@@ -6,11 +6,9 @@
 // already climbing on buy-dominant flow; pyramid adds on strength; exit on
 // take-profit tranches, trailing stop, hard stop, stall, or completion guard.
 // Breadth first: aim for 40-70 distinct mints, 100-250 fills, fee-robust.
-// v3: stricter entry (1.5x-2.5x, 70% buy share, 6+ trades), earlier TP1 (+35%),
-// trailing stop armed at +25% / 15% pullback, hard stop -12%, stall 300 slots,
-// buys at 80% of the per-mint cap (v1 grade: -0.53 SOL, 18% win rate).
-// v3: enter earlier (1.15x), let winners run (trail 25% below peak, armed +30%),
-// TP1 +40% / TP2 +100% (v2 grade: -0.63 SOL — tightening cut winners too).
+// v4: v1 thresholds + RECENCY entry signal (last 3 trades all buys, >= 0.3 SOL
+// buys in window) — the window buy-share alone is stale flow and buys the top
+// of the spike as flow turns (v1 -0.53, v2 -0.63, v3 -1.24 SOL on dev).
 //
 // Determinism: no clock, no Math.random, no unsorted iteration. All decisions are
 // functions of hello/batch data only (slots, reserves, fills).
@@ -20,31 +18,32 @@ import { runBot, LAMPORTS_PER_SOL, type BotState, type Batch, type OrderInput } 
 const SOL = LAMPORTS_PER_SOL; // 1_000_000_000n
 const SCALE = 1_000_000_000_000n; // price scale: lamports per token * 1e12
 
-// ---- tunables (v3 — different direction after v1/v2 both lost) ----
-// v1: -0.53 SOL (win 18%, DD 18.8%). v2: -0.63 SOL (win 21%, DD 8.4%).
-// Tightening entries + exits cut the losers AND the winners: the top-3 coins
-// made 56-67% of all gains, so the edge lives in the big runners. v2's armed
-// trailing stop (15% pullback after +25%) chopped runners mid-climb.
-// v3: enter EARLIER (1.15x, catching the climb instead of buying its top),
-// keep the 70% buy-share filter, and let winners run (trailing 25% below peak,
-// armed at +30%; TP1 +40%, TP2 +100%); losers still cut fast at -12%.
-const ENTRY_GAIN_MIN_NUM = 115n; // price >= 1.15x first-seen price
-const ENTRY_GAIN_MAX_NUM = 250n; // price <= 2.50x first-seen price (never chase the top)
-const ENTRY_BUY_SHARE_BPS = 7000; // >= 70% of recent window SOL flow must be buys
+// ---- tunables (v4 — structural fix after v1/v2/v3 all lost on dev) ----
+// v1: -0.53 SOL (win 18%). v2: -0.63 SOL (win 21%). v3: -1.24 SOL (win 15%).
+// Diagnosis: the buy-share window is BACKWARD-looking — a coin whose buys just
+// stopped still shows a high buy share, so entries buy the top of the spike
+// right as flow turns. v4 keeps v1's thresholds but adds a RECENCY signal:
+// the last 3 trades must all be buys (flow is live NOW, not just in the window)
+// and >= 0.3 SOL of buys must have landed in the window. Exits stay v1's
+// (TP1 +50%, TP2 +120%, trail 25% below peak once TP1, hard stop -20%).
+const ENTRY_GAIN_MIN_NUM = 135n; // price >= 1.35x first-seen price
+const ENTRY_GAIN_MAX_NUM = 300n; // price <= 3.00x first-seen price (never chase the top)
+const ENTRY_BUY_SHARE_BPS = 6500; // >= 65% of recent window SOL flow must be buys
 const ENTRY_TRADES_MIN = 4; // >= 4 trades in the recent window
+const ENTRY_BUY_STREAK_MIN = 3; // last N trades must all be buys (recency)
+const ENTRY_MIN_WIN_BUY_SOL = 300_000_000n; // >= 0.3 SOL of buys in the window
 const WINDOW_SLOTS = 60; // recent-flow window, in slots
 const ENTRY_MIN_MAXBUY = 50_000_000n; // 0.05 SOL: smaller buys are fee-dust
 const TARGET_BUY = 250_000_000n; // 0.25 SOL initial size
 const PYRAMID_ADD = 200_000_000n; // 0.20 SOL pyramid add
 const MAX_BUYS_PER_COIN = 3;
 const PYRAMID_GAIN_NUM = 115n; // add only if price >= 1.15x last buy price
-const TP1_NUM = 140n; // sell 1/3 at +40% vs entry
-const TP2_NUM = 200n; // sell 1/3 at +100% vs entry
-const TRAIL_NUM = 75n; // trailing stop: sell all at 25% below peak (once armed)
-const TRAIL_ARM_NUM = 130n; // trailing stop arms once peak >= +30% vs entry
-const HARD_STOP_NUM = 88n; // sell all at 12% below entry if never profitable
-const DEEP_STOP_NUM = 75n; // sell all at 25% below entry, always
-const STALL_SLOTS = 400; // sell all if no new high for this many slots
+const TP1_NUM = 150n; // sell 1/3 at +50% vs entry
+const TP2_NUM = 220n; // sell 1/3 at +120% vs entry
+const TRAIL_NUM = 75n; // trailing stop: sell all at 25% below peak (once TP1 hit)
+const HARD_STOP_NUM = 80n; // sell all at 20% below entry if never profitable
+const DEEP_STOP_NUM = 70n; // sell all at 30% below entry, always
+const STALL_SLOTS = 600; // sell all if no new high for this many slots
 const COMPLETION_GUARD_NUM = 800n; // sell all if price > 8x first-seen
 const LOSS_COOLDOWN_SLOTS = 600; // no re-entry into a coin just sold at a loss
 const PRUNE_IDLE_SLOTS = 3000; // forget curves idle this long (not held)
@@ -63,6 +62,7 @@ interface Tracked {
   winSellSol: bigint;
   winTrades: number;
   winBuys: number;
+  buyStreak: number; // consecutive buys at the end of the trade sequence
   completed: boolean;
 }
 
@@ -112,6 +112,7 @@ function getTracked(state: BotState, mint: string, slot: number): Tracked {
     winSellSol: 0n,
     winTrades: 0,
     winBuys: 0,
+    buyStreak: 0,
     completed: false,
   };
   tracked.set(mint, t);
@@ -167,8 +168,10 @@ await runBot({
         if (e.is_buy) {
           t.winBuySol += solAmt;
           t.winBuys += 1;
+          t.buyStreak += 1;
         } else {
           t.winSellSol += solAmt;
+          t.buyStreak = 0;
         }
         t.winTrades += 1;
       }
@@ -243,12 +246,7 @@ await runBot({
         sellTokens = tokens / 3n;
         hh.tp2 = true;
         reason = 'tp2';
-      } else if (
-        hh.peakPrice >= (hh.entryPrice * TRAIL_ARM_NUM) / 100n &&
-        p < (hh.peakPrice * TRAIL_NUM) / 100n
-      ) {
-        // Trailing stop arms once the coin is +25%: a 15% pullback from the
-        // peak locks the gain instead of bleeding back to entry.
+      } else if (hh.tp1 && p < (hh.peakPrice * TRAIL_NUM) / 100n) {
         sellTokens = tokens;
         reason = 'trail';
       } else if (!hh.tp1 && p < (hh.entryPrice * HARD_STOP_NUM) / 100n) {
@@ -308,9 +306,12 @@ await runBot({
         const buyShareBps = Number((t.winBuySol * 10000n) / flow);
         if (buyShareBps < ENTRY_BUY_SHARE_BPS) continue;
         if (t.winTrades < ENTRY_TRADES_MIN) continue;
-        // Size buys at most 80% of the per-mint cap: reserves move between
-        // decision and fill (2 slots later), and a buy sized right at the cap
-        // is often rejected as max_order_size at fill time.
+        // Recency: the last trades must all be buys and real buy SOL must have
+        // landed in the window — a high window buy-share alone is stale flow.
+        if (t.buyStreak < ENTRY_BUY_STREAK_MIN) continue;
+        if (t.winBuySol < ENTRY_MIN_WIN_BUY_SOL) continue;
+        // Size gate: the 1%-of-real-reserves cap must allow a useful buy.
+        // Size at most 80% of the cap: reserves move between decision and fill.
         const maxBuy = state.maxBuyLamports(mint);
         if (maxBuy < ENTRY_MIN_MAXBUY) continue;
         const usableCap = (maxBuy * MAXBUY_USE_NUM) / 100n;
