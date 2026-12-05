@@ -6,9 +6,6 @@
 // already climbing on buy-dominant flow; pyramid adds on strength; exit on
 // take-profit tranches, trailing stop, hard stop, stall, or completion guard.
 // Breadth first: aim for 40-70 distinct mints, 100-250 fills, fee-robust.
-// v4: v1 thresholds + RECENCY entry signal (last 3 trades all buys, >= 0.3 SOL
-// buys in window) — the window buy-share alone is stale flow and buys the top
-// of the spike as flow turns (v1 -0.53, v2 -0.63, v3 -1.24 SOL on dev).
 //
 // Determinism: no clock, no Math.random, no unsorted iteration. All decisions are
 // functions of hello/batch data only (slots, reserves, fills).
@@ -18,20 +15,11 @@ import { runBot, LAMPORTS_PER_SOL, type BotState, type Batch, type OrderInput } 
 const SOL = LAMPORTS_PER_SOL; // 1_000_000_000n
 const SCALE = 1_000_000_000_000n; // price scale: lamports per token * 1e12
 
-// ---- tunables (v4 — structural fix after v1/v2/v3 all lost on dev) ----
-// v1: -0.53 SOL (win 18%). v2: -0.63 SOL (win 21%). v3: -1.24 SOL (win 15%).
-// Diagnosis: the buy-share window is BACKWARD-looking — a coin whose buys just
-// stopped still shows a high buy share, so entries buy the top of the spike
-// right as flow turns. v4 keeps v1's thresholds but adds a RECENCY signal:
-// the last 3 trades must all be buys (flow is live NOW, not just in the window)
-// and >= 0.3 SOL of buys must have landed in the window. Exits stay v1's
-// (TP1 +50%, TP2 +120%, trail 25% below peak once TP1, hard stop -20%).
+// ---- tunables (v1, robust defaults from the study) ----
 const ENTRY_GAIN_MIN_NUM = 135n; // price >= 1.35x first-seen price
 const ENTRY_GAIN_MAX_NUM = 300n; // price <= 3.00x first-seen price (never chase the top)
 const ENTRY_BUY_SHARE_BPS = 6500; // >= 65% of recent window SOL flow must be buys
 const ENTRY_TRADES_MIN = 4; // >= 4 trades in the recent window
-const ENTRY_BUY_STREAK_MIN = 3; // last N trades must all be buys (recency)
-const ENTRY_MIN_WIN_BUY_SOL = 300_000_000n; // >= 0.3 SOL of buys in the window
 const WINDOW_SLOTS = 60; // recent-flow window, in slots
 const ENTRY_MIN_MAXBUY = 50_000_000n; // 0.05 SOL: smaller buys are fee-dust
 const TARGET_BUY = 250_000_000n; // 0.25 SOL initial size
@@ -48,7 +36,6 @@ const COMPLETION_GUARD_NUM = 800n; // sell all if price > 8x first-seen
 const LOSS_COOLDOWN_SLOTS = 600; // no re-entry into a coin just sold at a loss
 const PRUNE_IDLE_SLOTS = 3000; // forget curves idle this long (not held)
 const CASH_RESERVE = 100_000_000n; // keep 0.1 SOL cash in hand
-const MAXBUY_USE_NUM = 80n; // size buys at most 80% of the per-mint cap (fewer rejections)
 
 interface Tracked {
   mint: string;
@@ -62,7 +49,6 @@ interface Tracked {
   winSellSol: bigint;
   winTrades: number;
   winBuys: number;
-  buyStreak: number; // consecutive buys at the end of the trade sequence
   completed: boolean;
 }
 
@@ -112,7 +98,6 @@ function getTracked(state: BotState, mint: string, slot: number): Tracked {
     winSellSol: 0n,
     winTrades: 0,
     winBuys: 0,
-    buyStreak: 0,
     completed: false,
   };
   tracked.set(mint, t);
@@ -168,10 +153,8 @@ await runBot({
         if (e.is_buy) {
           t.winBuySol += solAmt;
           t.winBuys += 1;
-          t.buyStreak += 1;
         } else {
           t.winSellSol += solAmt;
-          t.buyStreak = 0;
         }
         t.winTrades += 1;
       }
@@ -306,19 +289,13 @@ await runBot({
         const buyShareBps = Number((t.winBuySol * 10000n) / flow);
         if (buyShareBps < ENTRY_BUY_SHARE_BPS) continue;
         if (t.winTrades < ENTRY_TRADES_MIN) continue;
-        // Recency: the last trades must all be buys and real buy SOL must have
-        // landed in the window — a high window buy-share alone is stale flow.
-        if (t.buyStreak < ENTRY_BUY_STREAK_MIN) continue;
-        if (t.winBuySol < ENTRY_MIN_WIN_BUY_SOL) continue;
         // Size gate: the 1%-of-real-reserves cap must allow a useful buy.
-        // Size at most 80% of the cap: reserves move between decision and fill.
         const maxBuy = state.maxBuyLamports(mint);
         if (maxBuy < ENTRY_MIN_MAXBUY) continue;
-        const usableCap = (maxBuy * MAXBUY_USE_NUM) / 100n;
         const freeCash = state.freeCashLamports() - txFee - CASH_RESERVE;
         if (freeCash <= 0n) continue;
         let size = TARGET_BUY;
-        if (size > usableCap) size = usableCap;
+        if (size > maxBuy) size = maxBuy;
         if (size > freeCash) size = freeCash;
         if (size < ENTRY_MIN_MAXBUY) continue;
         // Momentum score: gain x buy-share x velocity (bigger is better).
@@ -382,11 +359,10 @@ await runBot({
         if (buyShareBps < ENTRY_BUY_SHARE_BPS) continue;
         const maxBuy = state.maxBuyLamports(mint);
         if (maxBuy < ENTRY_MIN_MAXBUY) continue;
-        const usableCap = (maxBuy * MAXBUY_USE_NUM) / 100n;
         const freeCash = state.freeCashLamports() - txFee - CASH_RESERVE;
         if (freeCash < ENTRY_MIN_MAXBUY) continue;
         let size = PYRAMID_ADD;
-        if (size > usableCap) size = usableCap;
+        if (size > maxBuy) size = maxBuy;
         if (size > freeCash) size = freeCash;
         if (size < ENTRY_MIN_MAXBUY) continue;
         orders.push({ side: 'buy', mint, quote_lamports: size, max_slippage_bps: 200 });
