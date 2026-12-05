@@ -6,9 +6,11 @@
 // already climbing on buy-dominant flow; pyramid adds on strength; exit on
 // take-profit tranches, trailing stop, hard stop, stall, or completion guard.
 // Breadth first: aim for 40-70 distinct mints, 100-250 fills, fee-robust.
-// v2: stricter entry (1.5x-2.5x, 70% buy share, 6+ trades), earlier TP1 (+35%),
+// v3: stricter entry (1.5x-2.5x, 70% buy share, 6+ trades), earlier TP1 (+35%),
 // trailing stop armed at +25% / 15% pullback, hard stop -12%, stall 300 slots,
 // buys at 80% of the per-mint cap (v1 grade: -0.53 SOL, 18% win rate).
+// v3: enter earlier (1.15x), let winners run (trail 25% below peak, armed +30%),
+// TP1 +40% / TP2 +100% (v2 grade: -0.63 SOL — tightening cut winners too).
 //
 // Determinism: no clock, no Math.random, no unsorted iteration. All decisions are
 // functions of hello/batch data only (slots, reserves, fills).
@@ -18,28 +20,31 @@ import { runBot, LAMPORTS_PER_SOL, type BotState, type Batch, type OrderInput } 
 const SOL = LAMPORTS_PER_SOL; // 1_000_000_000n
 const SCALE = 1_000_000_000_000n; // price scale: lamports per token * 1e12
 
-// ---- tunables (v2, tightened after grade-local v1: -0.53 SOL, win rate 18%) ----
-// v1 lost because entries were too loose (154 coins, most never reached +50% TP1
-// and bled to the -20% hard stop) and buys sized right at the 1% cap got
-// rejected (123 rejected). v2: stricter entry, earlier profit-taking, tighter
-// stops, buys sized at 80% of the cap.
-const ENTRY_GAIN_MIN_NUM = 150n; // price >= 1.50x first-seen price
+// ---- tunables (v3 — different direction after v1/v2 both lost) ----
+// v1: -0.53 SOL (win 18%, DD 18.8%). v2: -0.63 SOL (win 21%, DD 8.4%).
+// Tightening entries + exits cut the losers AND the winners: the top-3 coins
+// made 56-67% of all gains, so the edge lives in the big runners. v2's armed
+// trailing stop (15% pullback after +25%) chopped runners mid-climb.
+// v3: enter EARLIER (1.15x, catching the climb instead of buying its top),
+// keep the 70% buy-share filter, and let winners run (trailing 25% below peak,
+// armed at +30%; TP1 +40%, TP2 +100%); losers still cut fast at -12%.
+const ENTRY_GAIN_MIN_NUM = 115n; // price >= 1.15x first-seen price
 const ENTRY_GAIN_MAX_NUM = 250n; // price <= 2.50x first-seen price (never chase the top)
 const ENTRY_BUY_SHARE_BPS = 7000; // >= 70% of recent window SOL flow must be buys
-const ENTRY_TRADES_MIN = 6; // >= 6 trades in the recent window
+const ENTRY_TRADES_MIN = 4; // >= 4 trades in the recent window
 const WINDOW_SLOTS = 60; // recent-flow window, in slots
 const ENTRY_MIN_MAXBUY = 50_000_000n; // 0.05 SOL: smaller buys are fee-dust
 const TARGET_BUY = 250_000_000n; // 0.25 SOL initial size
 const PYRAMID_ADD = 200_000_000n; // 0.20 SOL pyramid add
 const MAX_BUYS_PER_COIN = 3;
 const PYRAMID_GAIN_NUM = 115n; // add only if price >= 1.15x last buy price
-const TP1_NUM = 135n; // sell 1/3 at +35% vs entry
-const TP2_NUM = 190n; // sell 1/3 at +90% vs entry
-const TRAIL_NUM = 85n; // trailing stop: sell all at 15% below peak (once peak +25%)
-const TRAIL_ARM_NUM = 125n; // trailing stop arms once peak >= +25% vs entry
+const TP1_NUM = 140n; // sell 1/3 at +40% vs entry
+const TP2_NUM = 200n; // sell 1/3 at +100% vs entry
+const TRAIL_NUM = 75n; // trailing stop: sell all at 25% below peak (once armed)
+const TRAIL_ARM_NUM = 130n; // trailing stop arms once peak >= +30% vs entry
 const HARD_STOP_NUM = 88n; // sell all at 12% below entry if never profitable
 const DEEP_STOP_NUM = 75n; // sell all at 25% below entry, always
-const STALL_SLOTS = 300; // sell all if no new high for this many slots
+const STALL_SLOTS = 400; // sell all if no new high for this many slots
 const COMPLETION_GUARD_NUM = 800n; // sell all if price > 8x first-seen
 const LOSS_COOLDOWN_SLOTS = 600; // no re-entry into a coin just sold at a loss
 const PRUNE_IDLE_SLOTS = 3000; // forget curves idle this long (not held)
