@@ -6,6 +6,9 @@
 // already climbing on buy-dominant flow; pyramid adds on strength; exit on
 // take-profit tranches, trailing stop, hard stop, stall, or completion guard.
 // Breadth first: aim for 40-70 distinct mints, 100-250 fills, fee-robust.
+// v2: stricter entry (1.5x-2.5x, 70% buy share, 6+ trades), earlier TP1 (+35%),
+// trailing stop armed at +25% / 15% pullback, hard stop -12%, stall 300 slots,
+// buys at 80% of the per-mint cap (v1 grade: -0.53 SOL, 18% win rate).
 //
 // Determinism: no clock, no Math.random, no unsorted iteration. All decisions are
 // functions of hello/batch data only (slots, reserves, fills).
@@ -15,27 +18,33 @@ import { runBot, LAMPORTS_PER_SOL, type BotState, type Batch, type OrderInput } 
 const SOL = LAMPORTS_PER_SOL; // 1_000_000_000n
 const SCALE = 1_000_000_000_000n; // price scale: lamports per token * 1e12
 
-// ---- tunables (v1, robust defaults from the study) ----
-const ENTRY_GAIN_MIN_NUM = 135n; // price >= 1.35x first-seen price
-const ENTRY_GAIN_MAX_NUM = 300n; // price <= 3.00x first-seen price (never chase the top)
-const ENTRY_BUY_SHARE_BPS = 6500; // >= 65% of recent window SOL flow must be buys
-const ENTRY_TRADES_MIN = 4; // >= 4 trades in the recent window
+// ---- tunables (v2, tightened after grade-local v1: -0.53 SOL, win rate 18%) ----
+// v1 lost because entries were too loose (154 coins, most never reached +50% TP1
+// and bled to the -20% hard stop) and buys sized right at the 1% cap got
+// rejected (123 rejected). v2: stricter entry, earlier profit-taking, tighter
+// stops, buys sized at 80% of the cap.
+const ENTRY_GAIN_MIN_NUM = 150n; // price >= 1.50x first-seen price
+const ENTRY_GAIN_MAX_NUM = 250n; // price <= 2.50x first-seen price (never chase the top)
+const ENTRY_BUY_SHARE_BPS = 7000; // >= 70% of recent window SOL flow must be buys
+const ENTRY_TRADES_MIN = 6; // >= 6 trades in the recent window
 const WINDOW_SLOTS = 60; // recent-flow window, in slots
 const ENTRY_MIN_MAXBUY = 50_000_000n; // 0.05 SOL: smaller buys are fee-dust
 const TARGET_BUY = 250_000_000n; // 0.25 SOL initial size
 const PYRAMID_ADD = 200_000_000n; // 0.20 SOL pyramid add
 const MAX_BUYS_PER_COIN = 3;
 const PYRAMID_GAIN_NUM = 115n; // add only if price >= 1.15x last buy price
-const TP1_NUM = 150n; // sell 1/3 at +50% vs entry
-const TP2_NUM = 220n; // sell 1/3 at +120% vs entry
-const TRAIL_NUM = 75n; // trailing stop: sell all at 25% below peak (once TP1 hit)
-const HARD_STOP_NUM = 80n; // sell all at 20% below entry if never profitable
-const DEEP_STOP_NUM = 70n; // sell all at 30% below entry, always
-const STALL_SLOTS = 600; // sell all if no new high for this many slots
+const TP1_NUM = 135n; // sell 1/3 at +35% vs entry
+const TP2_NUM = 190n; // sell 1/3 at +90% vs entry
+const TRAIL_NUM = 85n; // trailing stop: sell all at 15% below peak (once peak +25%)
+const TRAIL_ARM_NUM = 125n; // trailing stop arms once peak >= +25% vs entry
+const HARD_STOP_NUM = 88n; // sell all at 12% below entry if never profitable
+const DEEP_STOP_NUM = 75n; // sell all at 25% below entry, always
+const STALL_SLOTS = 300; // sell all if no new high for this many slots
 const COMPLETION_GUARD_NUM = 800n; // sell all if price > 8x first-seen
 const LOSS_COOLDOWN_SLOTS = 600; // no re-entry into a coin just sold at a loss
 const PRUNE_IDLE_SLOTS = 3000; // forget curves idle this long (not held)
 const CASH_RESERVE = 100_000_000n; // keep 0.1 SOL cash in hand
+const MAXBUY_USE_NUM = 80n; // size buys at most 80% of the per-mint cap (fewer rejections)
 
 interface Tracked {
   mint: string;
@@ -229,7 +238,12 @@ await runBot({
         sellTokens = tokens / 3n;
         hh.tp2 = true;
         reason = 'tp2';
-      } else if (hh.tp1 && p < (hh.peakPrice * TRAIL_NUM) / 100n) {
+      } else if (
+        hh.peakPrice >= (hh.entryPrice * TRAIL_ARM_NUM) / 100n &&
+        p < (hh.peakPrice * TRAIL_NUM) / 100n
+      ) {
+        // Trailing stop arms once the coin is +25%: a 15% pullback from the
+        // peak locks the gain instead of bleeding back to entry.
         sellTokens = tokens;
         reason = 'trail';
       } else if (!hh.tp1 && p < (hh.entryPrice * HARD_STOP_NUM) / 100n) {
@@ -289,13 +303,16 @@ await runBot({
         const buyShareBps = Number((t.winBuySol * 10000n) / flow);
         if (buyShareBps < ENTRY_BUY_SHARE_BPS) continue;
         if (t.winTrades < ENTRY_TRADES_MIN) continue;
-        // Size gate: the 1%-of-real-reserves cap must allow a useful buy.
+        // Size buys at most 80% of the per-mint cap: reserves move between
+        // decision and fill (2 slots later), and a buy sized right at the cap
+        // is often rejected as max_order_size at fill time.
         const maxBuy = state.maxBuyLamports(mint);
         if (maxBuy < ENTRY_MIN_MAXBUY) continue;
+        const usableCap = (maxBuy * MAXBUY_USE_NUM) / 100n;
         const freeCash = state.freeCashLamports() - txFee - CASH_RESERVE;
         if (freeCash <= 0n) continue;
         let size = TARGET_BUY;
-        if (size > maxBuy) size = maxBuy;
+        if (size > usableCap) size = usableCap;
         if (size > freeCash) size = freeCash;
         if (size < ENTRY_MIN_MAXBUY) continue;
         // Momentum score: gain x buy-share x velocity (bigger is better).
@@ -359,10 +376,11 @@ await runBot({
         if (buyShareBps < ENTRY_BUY_SHARE_BPS) continue;
         const maxBuy = state.maxBuyLamports(mint);
         if (maxBuy < ENTRY_MIN_MAXBUY) continue;
+        const usableCap = (maxBuy * MAXBUY_USE_NUM) / 100n;
         const freeCash = state.freeCashLamports() - txFee - CASH_RESERVE;
         if (freeCash < ENTRY_MIN_MAXBUY) continue;
         let size = PYRAMID_ADD;
-        if (size > maxBuy) size = maxBuy;
+        if (size > usableCap) size = usableCap;
         if (size > freeCash) size = freeCash;
         if (size < ENTRY_MIN_MAXBUY) continue;
         orders.push({ side: 'buy', mint, quote_lamports: size, max_slippage_bps: 200 });
